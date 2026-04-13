@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>UK Salary Sacrifice Calculator — 2024/25</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = {
+    darkMode: 'class',
+    theme: {
+      extend: {
+        fontFamily: {
+          sans: ['-apple-system','BlinkMacSystemFont','"Segoe UI"','Roboto','"Helvetica Neue"','Arial','sans-serif'],
+        },
+      }
+    }
+  }
+</script>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/prop-types@15.8.1/prop-types.min.js"></script>
+<script src="https://unpkg.com/recharts@2.12.7/umd/Recharts.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  html,body{background:#f7f7f5}
+  html.dark,html.dark body{background:#0b0b0c}
+  input[type=range]{-webkit-appearance:none;appearance:none;background:transparent;width:100%}
+  input[type=range]::-webkit-slider-runnable-track{height:4px;border-radius:999px;background:linear-gradient(to right,currentColor var(--p,0%),rgba(127,127,127,.2) var(--p,0%))}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:18px;height:18px;border-radius:999px;background:#fff;border:1px solid rgba(0,0,0,.15);margin-top:-7px;box-shadow:0 1px 2px rgba(0,0,0,.2);cursor:pointer}
+  .dark input[type=range]::-webkit-slider-thumb{background:#e5e5e5;border-color:rgba(255,255,255,.15)}
+  input[type=range]::-moz-range-track{height:4px;border-radius:999px;background:rgba(127,127,127,.2)}
+  input[type=range]::-moz-range-progress{height:4px;border-radius:999px;background:currentColor}
+  input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:999px;background:#fff;border:1px solid rgba(0,0,0,.2);cursor:pointer}
+  /* strip number input spinners */
+  input[type=number]::-webkit-outer-spin-button,
+  input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+  input[type=number]{-moz-appearance:textfield}
+</style>
+</head>
+<body class="font-sans text-zinc-900 dark:text-zinc-100 antialiased">
+<div id="root"></div>
+
+<script type="text/babel" data-presets="env,react">
+const { useState, useMemo, useEffect } = React;
+const { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend, CartesianGrid } = Recharts;
+
+// ---------- Tax models (2024/25) ----------
+const SCOTLAND_BANDS = [
+  { key: 'pa',   name: 'Personal allowance', from: 0,       to: 12570,  rate: 0.00 },
+  { key: 'str',  name: 'Starter',            from: 12570,   to: 14876,  rate: 0.19 },
+  { key: 'bas',  name: 'Basic',              from: 14876,   to: 26561,  rate: 0.20 },
+  { key: 'int',  name: 'Intermediate',       from: 26561,   to: 43662,  rate: 0.21 },
+  { key: 'hig',  name: 'Higher',             from: 43662,   to: 75000,  rate: 0.42 },
+  { key: 'adv',  name: 'Advanced',           from: 75000,   to: 125140, rate: 0.45 },
+  { key: 'top',  name: 'Top',                from: 125140,  to: Infinity, rate: 0.48 },
+];
+
+const ENGLAND_BANDS = [
+  { key: 'pa',   name: 'Personal allowance', from: 0,       to: 12570,  rate: 0.00 },
+  { key: 'bas',  name: 'Basic',              from: 12570,   to: 50270,  rate: 0.20 },
+  { key: 'hig',  name: 'Higher',             from: 50270,   to: 125140, rate: 0.40 },
+  { key: 'add',  name: 'Additional',         from: 125140,  to: Infinity, rate: 0.45 },
+];
+
+// Biggest efficiency cliff below Higher — the default "optimal" target.
+const OPTIMAL_TARGET = {
+  england:  50270,  // drop out of Higher 40% → Basic 20%
+  scotland: 43662,  // drop out of Higher 42% → Intermediate 21%
+};
+
+const NI_PT = 12570;
+const NI_UEL = 50270;
+const NI_MAIN = 0.08;
+const NI_UPPER = 0.02;
+
+function incomeTax(gross, bands) {
+  let tax = 0;
+  for (const b of bands) {
+    if (gross <= b.from) break;
+    const top = Math.min(gross, b.to);
+    tax += Math.max(0, top - b.from) * b.rate;
+  }
+  return tax;
+}
+
+function nationalInsurance(gross) {
+  if (gross <= NI_PT) return 0;
+  const main = Math.min(gross, NI_UEL) - NI_PT;
+  const upper = Math.max(0, gross - NI_UEL);
+  return main * NI_MAIN + upper * NI_UPPER;
+}
+
+function marginalRates(gross, bands) {
+  const band = bands.find(b => gross >= b.from && gross < b.to) || bands[0];
+  const niRate = gross < NI_PT ? 0 : gross < NI_UEL ? NI_MAIN : NI_UPPER;
+  return { band, incomeRate: band.rate, niRate };
+}
+
+// ---------- helpers ----------
+const GBP0 = new Intl.NumberFormat('en-GB',{style:'currency',currency:'GBP',maximumFractionDigits:0});
+const fmtRange = (from,to) => to === Infinity ? `${GBP0.format(from+1)}+` : `${GBP0.format(from+1)} – ${GBP0.format(to)}`;
+const clamp = (v,min,max) => Math.max(min, Math.min(max, v));
+
+function efficiencyFor(band) {
+  const niAtBand = band.from >= NI_UEL ? NI_UPPER : band.from >= NI_PT ? NI_MAIN : 0;
+  const combined = band.rate + niAtBand;
+  if (combined === 0) return { label:'None', cls:'bg-zinc-200 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400' };
+  if (combined < 0.30) return { label:'Weak', cls:'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' };
+  if (combined < 0.40) return { label:'Moderate', cls:'bg-yellow-100 text-yellow-800 dark:bg-yellow-900/40 dark:text-yellow-300' };
+  if (combined < 0.48) return { label:'Strong', cls:'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300' };
+  if (combined < 0.50) return { label:'Strongest', cls:'bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300' };
+  return { label:'Max', cls:'bg-violet-100 text-violet-800 dark:bg-violet-900/40 dark:text-violet-300' };
+}
+
+// ---------- UI bits ----------
+function NumberField({ value, onChange, min, max, step, prefix, suffix, className }) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => { setText(String(value)); }, [value]);
+  return (
+    <div className={`inline-flex items-center rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-sm px-2 py-1 focus-within:ring-2 focus-within:ring-indigo-500/40 ${className||''}`}>
+      {prefix && <span className="text-zinc-400 dark:text-zinc-500 mr-0.5">{prefix}</span>}
+      <input
+        type="number"
+        className="w-24 bg-transparent outline-none tabular-nums text-right font-medium"
+        value={text}
+        min={min} max={max} step={step}
+        onChange={(e) => {
+          setText(e.target.value);
+          const n = parseFloat(e.target.value);
+          if (!Number.isNaN(n)) onChange(clamp(n, min, max));
+        }}
+        onBlur={() => {
+          const n = parseFloat(text);
+          const v = Number.isNaN(n) ? min : clamp(n, min, max);
+          onChange(v);
+          setText(String(v));
+        }}
+      />
+      {suffix && <span className="text-zinc-400 dark:text-zinc-500 ml-0.5">{suffix}</span>}
+    </div>
+  );
+}
+
+function SliderWithInput({ label, value, onChange, min, max, step, suffix, accessory }) {
+  const pct = ((value - min) / (max - min)) * 100;
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-2 gap-3 flex-wrap">
+        <label className="text-sm text-zinc-500 dark:text-zinc-400">{label}</label>
+        <div className="flex items-center gap-2">
+          {accessory}
+          <NumberField
+            value={value} onChange={onChange}
+            min={min} max={max} step={1}
+            prefix="£" suffix={suffix ? <span className="text-xs">{suffix}</span> : null}
+          />
+        </div>
+      </div>
+      <input
+        type="range"
+        min={min} max={max} step={step} value={value}
+        onChange={(e)=>onChange(Number(e.target.value))}
+        className="text-zinc-900 dark:text-zinc-100"
+        style={{ ['--p']: pct + '%' }}
+      />
+      <div className="flex justify-between mt-1 text-[11px] text-zinc-400 dark:text-zinc-500 tabular-nums">
+        <span>{GBP0.format(min)}</span>
+        <span>{GBP0.format(max)}</span>
+      </div>
+    </div>
+  );
+}
+
+function Stat({ label, value, sub, accent }) {
+  return (
+    <div className="rounded-xl p-4 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800">
+      <div className="text-xs text-zinc-500 dark:text-zinc-400 leading-tight mb-1">{label}</div>
+      <div className={`text-2xl font-semibold tabular-nums ${accent||''}`}>{value}</div>
+      {sub && <div className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-1">{sub}</div>}
+    </div>
+  );
+}
+
+function App() {
+  const [region, setRegion] = useState('england');
+  const [gross, setGross] = useState(25000);
+  const [monthlySac, setMonthlySac] = useState(0);
+  const [isDark, setIsDark] = useState(
+    typeof window !== 'undefined' && document.documentElement.classList.contains('dark')
+  );
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', isDark);
+  }, [isDark]);
+
+  const bands = region === 'scotland' ? SCOTLAND_BANDS : ENGLAND_BANDS;
+  const SLIDER_GROSS_MAX = 200000;
+  const SLIDER_SAC_MAX = 5000;
+  const annualSac = monthlySac * 12;
+
+  const targetGross = OPTIMAL_TARGET[region];
+  const optimalMonthly = clamp(
+    Math.floor((gross - targetGross) / 12 / 25) * 25,
+    0, SLIDER_SAC_MAX
+  );
+  const atOptimal = monthlySac === optimalMonthly && optimalMonthly > 0;
+
+  const calc = useMemo(() => {
+    const sacrificed = Math.min(annualSac, gross);
+    const postGross = gross - sacrificed;
+
+    const taxBefore = incomeTax(gross, bands);
+    const niBefore  = nationalInsurance(gross);
+    const takeBefore = gross - taxBefore - niBefore;
+
+    const taxAfter = incomeTax(postGross, bands);
+    const niAfter  = nationalInsurance(postGross);
+    const takeAfter = postGross - taxAfter - niAfter;
+
+    const felt = takeBefore - takeAfter;
+    const { band, incomeRate, niRate } = marginalRates(postGross, bands);
+    const marginalCombined = incomeRate + niRate;
+    const realCostPer100 = sacrificed > 0 ? (felt / sacrificed) * 100 : 100;
+
+    return {
+      gross, sacrificed, postGross,
+      taxBefore, niBefore, takeBefore,
+      taxAfter, niAfter, takeAfter,
+      felt, band, incomeRate, niRate, marginalCombined, realCostPer100,
+    };
+  }, [gross, annualSac, bands]);
+
+  const chartData = useMemo(() => ([
+    { scenario: 'Before', 'Take-home': Math.max(0, calc.takeBefore), 'Income tax': calc.taxBefore, 'NI': calc.niBefore, 'Pension': 0 },
+    { scenario: 'After',  'Take-home': Math.max(0, calc.takeAfter),  'Income tax': calc.taxAfter,  'NI': calc.niAfter,  'Pension': calc.sacrificed },
+  ]), [calc]);
+
+  const hmrcSaved = (calc.taxBefore + calc.niBefore) - (calc.taxAfter + calc.niAfter);
+  const toPension = calc.sacrificed;
+
+  const colors = {
+    take: isDark ? '#34d399' : '#059669',
+    tax:  isDark ? '#f87171' : '#dc2626',
+    ni:   isDark ? '#fbbf24' : '#d97706',
+    pen:  isDark ? '#818cf8' : '#4f46e5',
+    grid: isDark ? '#27272a' : '#e4e4e7',
+    axis: isDark ? '#71717a' : '#71717a',
+  };
+
+  const regionLabel = region === 'scotland' ? 'Scotland' : 'England / Wales / NI';
+
+  return (
+    <div className="min-h-screen">
+      <div className="max-w-6xl mx-auto px-6 py-10">
+        <header className="flex items-start justify-between mb-6 gap-4 flex-wrap">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">UK salary sacrifice calculator</h1>
+            <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">2024/25 bands · pension via salary sacrifice (tax &amp; NI saving)</p>
+          </div>
+          <button
+            onClick={()=>setIsDark(v=>!v)}
+            className="text-xs px-3 py-1.5 rounded-full border border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-900"
+          >{isDark ? 'Light' : 'Dark'}</button>
+        </header>
+
+        {/* Region tabs */}
+        <div className="inline-flex rounded-xl border border-zinc-200 dark:border-zinc-800 p-1 bg-white dark:bg-zinc-900 mb-6">
+          {[
+            { k:'england',  label:'England / Wales / NI' },
+            { k:'scotland', label:'Scotland' },
+          ].map(t => (
+            <button
+              key={t.k}
+              onClick={()=>setRegion(t.k)}
+              className={`px-4 py-1.5 text-sm rounded-lg transition ${
+                region === t.k
+                  ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
+                  : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
+              }`}
+            >{t.label}</button>
+          ))}
+        </div>
+
+        {/* Sliders */}
+        <div className="grid md:grid-cols-2 gap-6 mb-8 p-6 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800">
+          <SliderWithInput
+            label="Gross salary"
+            value={gross} min={0} max={SLIDER_GROSS_MAX} step={500}
+            onChange={setGross}
+            suffix="/yr"
+          />
+          <SliderWithInput
+            label="Monthly pension sacrifice"
+            value={monthlySac} min={0} max={SLIDER_SAC_MAX} step={25}
+            onChange={setMonthlySac}
+            suffix="/mo"
+            accessory={optimalMonthly > 0 && (
+              <button
+                onClick={()=>setMonthlySac(optimalMonthly)}
+                disabled={atOptimal}
+                className={`text-[11px] px-2.5 py-1 rounded-full border transition ${
+                  atOptimal
+                    ? 'border-emerald-500/40 text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 cursor-default'
+                    : 'border-indigo-500/50 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50'
+                }`}
+                title={`Pulls post-sacrifice gross to ${GBP0.format(targetGross)} — the biggest efficiency cliff.`}
+              >
+                {atOptimal ? '✓ at optimal' : `Optimal: ${GBP0.format(optimalMonthly)}/mo`}
+              </button>
+            )}
+          />
+        </div>
+
+        {/* Stats */}
+        <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-6">
+          <Stat label="Take-home (before)" value={`${GBP0.format(calc.takeBefore/12)}/mo`} sub={`${GBP0.format(calc.takeBefore)}/yr`} />
+          <Stat label="Take-home (after sac)" value={`${GBP0.format(calc.takeAfter/12)}/mo`} sub={`${GBP0.format(calc.takeAfter)}/yr`} />
+          <Stat label="Cash cost of sacrifice" value={`${GBP0.format(calc.felt/12)}/mo`} sub="You “feel” this" />
+          <Stat label="Pension added" value={`${GBP0.format(monthlySac)}/mo`} sub={`${GBP0.format(annualSac)}/yr going in`} />
+          <Stat label="Your marginal rate" value={`${Math.round(calc.marginalCombined*100)}%`} sub={`${calc.band.name} band`} />
+        </div>
+
+        {/* You vs HMRC + real cost */}
+        <div className="grid md:grid-cols-3 gap-3 mb-10">
+          <Stat label="Real cost per £100 in" value={GBP0.format(calc.realCostPer100)} sub={`${GBP0.format(100 - calc.realCostPer100)} saved vs HMRC`} />
+          <div className="rounded-xl p-4 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 md:col-span-2">
+            <div className="text-xs text-zinc-500 dark:text-zinc-400 mb-2">You vs HMRC</div>
+            <div className="flex items-center gap-3 mb-2">
+              <div className="flex-1 h-3 rounded-full bg-zinc-100 dark:bg-zinc-800 overflow-hidden flex">
+                <div className="h-full bg-indigo-500" style={{ width: `${toPension > 0 ? ((toPension - hmrcSaved)/toPension)*100 : 0}%` }} />
+                <div className="h-full bg-rose-500"   style={{ width: `${toPension > 0 ? (hmrcSaved/toPension)*100 : 0}%` }} />
+              </div>
+            </div>
+            <div className="flex justify-between text-xs tabular-nums">
+              <span className="text-indigo-600 dark:text-indigo-400">Your net cost: {GBP0.format(calc.felt)} <span className="text-zinc-400 dark:text-zinc-500">→ pension</span></span>
+              <span className="text-rose-600 dark:text-rose-400">HMRC would have taken: {GBP0.format(hmrcSaved)}</span>
+            </div>
+            <div className="mt-3 text-sm text-zinc-600 dark:text-zinc-300">
+              Sacrificing <span className="font-medium">{GBP0.format(annualSac)}</span> puts <span className="font-medium">{GBP0.format(toPension)}</span> into your pension, but only costs you <span className="font-medium">{GBP0.format(calc.felt)}</span> in take-home — <span className="font-medium">{GBP0.format(hmrcSaved)}</span> that would've gone to HMRC now goes to future-you.
+            </div>
+          </div>
+        </div>
+
+        {/* Chart */}
+        <div className="rounded-2xl p-6 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 mb-10">
+          <div className="flex items-baseline justify-between mb-4">
+            <div>
+              <div className="text-sm font-medium">Salary split</div>
+              <div className="text-xs text-zinc-500 dark:text-zinc-400">Where every pound of your gross goes</div>
+            </div>
+            <div className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">Gross {GBP0.format(gross)}/yr</div>
+          </div>
+          <div style={{width:'100%', height: 280}}>
+            <ResponsiveContainer>
+              <BarChart data={chartData} layout="vertical" margin={{top:10,right:24,left:24,bottom:0}}>
+                <CartesianGrid stroke={colors.grid} horizontal={false} />
+                <XAxis type="number" stroke={colors.axis} tickFormatter={(v)=>GBP0.format(v)} />
+                <YAxis type="category" dataKey="scenario" stroke={colors.axis} width={60} />
+                <Tooltip
+                  cursor={{ fill: isDark ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.03)' }}
+                  contentStyle={{ background: isDark ? '#18181b' : '#ffffff', border: `1px solid ${colors.grid}`, borderRadius: 8, fontSize: 12 }}
+                  formatter={(v)=>GBP0.format(v)}
+                />
+                <Legend wrapperStyle={{ fontSize: 12 }} />
+                <Bar dataKey="Take-home" stackId="a" fill={colors.take} />
+                <Bar dataKey="Income tax" stackId="a" fill={colors.tax} />
+                <Bar dataKey="NI" stackId="a" fill={colors.ni} />
+                <Bar dataKey="Pension" stackId="a" fill={colors.pen} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        {/* Band table */}
+        <div className="rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+          <div className="px-6 py-4 border-b border-zinc-200 dark:border-zinc-800">
+            <div className="text-sm font-medium">{regionLabel} tax bands — 2024/25</div>
+            <div className="text-xs text-zinc-500 dark:text-zinc-400">Your current band is highlighted</div>
+          </div>
+          <table className="w-full text-sm">
+            <thead className="text-[11px] uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+              <tr className="border-b border-zinc-200 dark:border-zinc-800">
+                <th className="text-left font-medium px-6 py-3">Band</th>
+                <th className="text-left font-medium px-4 py-3">Range</th>
+                <th className="text-left font-medium px-4 py-3">Tax</th>
+                <th className="text-left font-medium px-4 py-3">NI</th>
+                <th className="text-left font-medium px-4 py-3">Cost/£100</th>
+                <th className="text-left font-medium px-4 py-3">Rating</th>
+              </tr>
+            </thead>
+            <tbody>
+              {bands.map((b) => {
+                const niAtBand = b.from >= NI_UEL ? NI_UPPER : b.from >= NI_PT ? NI_MAIN : 0;
+                const combined = b.rate + niAtBand;
+                const costPer100 = 100 - combined * 100;
+                const eff = efficiencyFor(b);
+                const current = calc.band.key === b.key;
+                return (
+                  <tr key={b.key} className={`border-b border-zinc-100 dark:border-zinc-800/70 last:border-0 ${current ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
+                    <td className="px-6 py-3 font-medium">
+                      {b.name}
+                      {current && <span className="ml-2 text-[10px] text-indigo-600 dark:text-indigo-400">◂ you</span>}
+                    </td>
+                    <td className="px-4 py-3 text-zinc-600 dark:text-zinc-400 tabular-nums">{fmtRange(b.from, b.to)}</td>
+                    <td className="px-4 py-3 tabular-nums">{Math.round(b.rate*100)}%</td>
+                    <td className="px-4 py-3 tabular-nums">{Math.round(niAtBand*100)}%</td>
+                    <td className="px-4 py-3 tabular-nums font-medium">{GBP0.format(costPer100)}</td>
+                    <td className="px-4 py-3">
+                      <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium ${eff.cls}`}>
+                        {eff.label}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        <footer className="mt-8 text-[11px] text-zinc-400 dark:text-zinc-500 leading-relaxed">
+          Illustrative only. Uses {regionLabel} 2024/25 income tax bands and employee Class 1 NI (8% / 2%). Salary sacrifice assumed to reduce gross pay for both tax and NI. Ignores personal-allowance taper above £100k, student loans, pension annual allowance, and non-standard tax codes.
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
